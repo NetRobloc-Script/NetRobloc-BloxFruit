@@ -1,5 +1,5 @@
 --[[
-    ██  HOP MENU v3  •  BLOX FRUIT  ██
+    ██  HOP MENU v4  •  BLOX FRUIT  ██
 
     Dòng 1 : Hop Server Ít Người        (tiêu đề, kéo được)
     Dòng 2 : Auto Hop Server Ít Người   (bật / tắt)
@@ -8,9 +8,13 @@
 
     Sea 1: 2753915549 | Sea 2: 4442272183 | Sea 3: 7449423635
 
-    ► Nhớ đổi CONFIG.DiscordUrl và CONFIG.PlaceId cho khớp với bạn.
-    ► Điền CONFIG.ScriptUrl = link RAW GitHub của chính file này
-      để script tự chạy lại sau mỗi lần teleport.
+    --- v4 sửa gì so với bản cũ ---
+    1. Hop bằng TeleportAsync + TeleportOptions (TeleportToPlaceInstance bị
+       nhiều executor chặn -> bấm không vào). Có fallback về hàm cũ nếu lỗi.
+    2. Tự nới ngưỡng: không thấy <=3 thì thử <=6, <=9, <=12...
+    3. Lỗi hiện ngay trên menu (bản cũ chỉ warn -> bạn không thấy gì).
+    4. Nghe TeleportInitFailed để biết CHÍNH XÁC vì sao không vào được
+       (server đầy / bị chặn / chưa vào game...).
 ]]
 
 local Players          = game:GetService("Players")
@@ -18,16 +22,17 @@ local TeleportService  = game:GetService("TeleportService")
 local HttpService      = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService     = game:GetService("TweenService")
+local CoreGui          = game:GetService("CoreGui")
 
 -- ================== CONFIG ==================
 local CONFIG = {
     PlaceId    = 2753915549,                        -- Sea 1 | Sea 2 = 4442272183 | Sea 3 = 7449423635
     MinPlayers = 0,
-    MaxPlayers = 3,                                 -- "ít người" = 0 - 3
-    Delay      = 4,                                 -- giây giữa mỗi lần hop
+    MaxPlayers = 3,                                 -- "ít người" = 0 -> 3
+    Delay      = 5,                                 -- giây giữa mỗi lần hop
     MaxList    = 30,                                -- số server hiện trong danh sách
     DiscordUrl = "https://discord.gg/5vppsXWTqg",   -- link discord của bạn
-    ScriptUrl  = "",                                -- link RAW GitHub của chính script này
+    ScriptUrl  = "",                                -- link raw script này (để tự chạy lại sau khi hop)
 
     -- ===== NỀN (BACKGROUND) =====
     BgImage        = "",        -- "rbxassetid://1234567890" hoặc "https://..."
@@ -45,6 +50,7 @@ local COLOR = {
     Accent = Color3.fromRGB(120, 170, 255),
     Green  = Color3.fromRGB(110, 230, 160),
     Red    = Color3.fromRGB(255, 120, 120),
+    Yellow = Color3.fromRGB(255, 205, 110),
 }
 
 -- ================== HELPERS ==================
@@ -61,11 +67,11 @@ local function corner(radius, parent)
     return new("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
 end
 
-local function stroke(color, thickness, transparency, parent)
+local function stroke(color, thickness, parent)
     return new("UIStroke", {
-        Color = color or Color3.fromRGB(60, 60, 85),
+        Color = color or COLOR.Row,
         Thickness = thickness or 1,
-        Transparency = transparency or 0.4,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
     }, parent)
 end
 
@@ -78,261 +84,528 @@ local function httpGet(url)
             return res.Body
         end
     end
-    local ok, body = pcall(function()
-        return game:HttpGet(url)
-    end)
+    local ok, body = pcall(function() return game:HttpGet(url) end)
     if ok then return body end
     return nil
 end
 
 local function resolveBg(src)
     if not src or src == "" then return nil end
-    if src:sub(1, 13) == "rbxassetid://" or src:sub(1, 11) == "rbxasset://" then
+    if src:sub(1, 13) == "rbxassetid://" or src:sub(1, 10) == "rbxasset://" then
         return src
     end
-    if src:match("^https?://") then
+    if src:sub(1, 7) == "http://" or src:sub(1, 8) == "https://" then
         local gca = getcustomasset or (syn and syn.getcustomasset)
-        local wf  = writefile or (syn and syn.writefile)
+        local wf  = writefile
         if not (gca and wf) then return nil end
         local body = httpGet(src)
         if not body then return nil end
-        local name = "hopmenu_bg_" .. tostring(#body) .. ".png"
-        if not pcall(wf, name, body) then return nil end
-        local ok, asset = pcall(gca, name)
-        if ok and asset then return asset end
+        local name = "hopmenu_bg.png"
+        local ok = pcall(wf, name, body)
+        if not ok then return nil end
+        local ok2, path = pcall(gca, name)
+        if ok2 and path then return path end
+        return nil
     end
     return nil
 end
 
 -- ================== SERVER LIST ==================
+-- Trả về: list, errMessage
 local function getServers()
     local list, cursor = {}, nil
+    local lastErr = nil
+
     for _ = 1, 10 do
         local url = string.format(
             "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
             CONFIG.PlaceId, cursor and ("&cursor=" .. cursor) or ""
         )
+
         local body = httpGet(url)
-        if not body then break end
+        if not body then
+            lastErr = "Không gọi được API Roblox (executor chặn http?)"
+            break
+        end
 
         local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
-        if not ok or not data or not data.data then break end
+        if not ok or type(data) ~= "table" then
+            lastErr = "API trả dữ liệu lạ: " .. tostring(body):sub(1, 80)
+            break
+        end
 
-        for _, s in ipairs(data.data) do
-            table.insert(list, s)
+        if data.errors then
+            lastErr = "Roblox báo lỗi: " .. tostring(data.errors[1] and data.errors[1].message or "unknown")
+            break
+        end
+
+        local arr = data.data or {}
+        if #arr == 0 and #list == 0 then
+            lastErr = "API trả 0 server (placeId sai hoặc server đang ẩn)"
+        end
+
+        for _, s in ipairs(arr) do
+            if type(s) == "table" and s.id then
+                table.insert(list, s)
+            end
         end
 
         cursor = data.nextPageCursor
         if not cursor or cursor == "" then break end
     end
-    return list
+
+    return list, lastErr
 end
 
-local function pickBest()
+local function pickBest(maxN)
+    maxN = maxN or CONFIG.MaxPlayers
     local servers = getServers()
     if #servers == 0 then return nil end
 
     local good = {}
     for _, s in ipairs(servers) do
         local p = s.playing or 0
-        if s.id and s.id ~= ""
-            and s.id ~= game.JobId
+        local mx = s.maxPlayers or 0
+        local id = s.id
+
+        if id and id ~= ""
+            and id ~= game.JobId                    -- bỏ server đang ở
             and p >= CONFIG.MinPlayers
-            and p <= CONFIG.MaxPlayers then
-            table.insert(good, s)
+            and p <= maxN
+            and (mx == 0 or p < mx)                 -- bỏ server đầy
+        then
+            table.insert(good, { data = s, playing = p })
         end
     end
 
     if #good == 0 then return nil end
+
     table.sort(good, function(a, b)
-        return (a.playing or 0) < (b.playing or 0)
+        if a.playing == b.playing then
+            return (a.data.id or "") < (b.data.id or "")
+        end
+        return a.playing < b.playing
     end)
-    return good[1]
+
+    return good[1].data
 end
 
-local function doHop(target)
+-- ================== TELEPORT ==================
+local teleportFailMsg = nil
+
+pcall(function()
+    TeleportService.TeleportInitFailed:Connect(function(plr, result, err)
+        if plr == Players.LocalPlayer then
+            teleportFailMsg = string.format("%s (%s)", tostring(err), tostring(result))
+        end
+    end)
+end)
+
+local function queueReload()
     local q = queue_on_teleport or (syn and syn.queue_on_teleport) or queueonteleport
     if q and CONFIG.ScriptUrl ~= "" then
         pcall(q, string.format('loadstring(game:HttpGet("%s"))()', CONFIG.ScriptUrl))
     end
-    return pcall(function()
-        TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, target.id, Players.LocalPlayer)
+end
+
+-- Trả về ok, errMessage
+local function doHop(target)
+    local player = Players.LocalPlayer
+    if not player then
+        return false, "Chưa vào game"
+    end
+
+    if target.id == game.JobId then
+        return false, "Đang ở server này rồi"
+    end
+
+    queueReload()
+
+    teleportFailMsg = nil
+
+    -- Cách 1: TeleportAsync + TeleportOptions (Roblox khuyến nghị, chạy được nhiều nơi)
+    local ok1 = pcall(function()
+        local opts = Instance.new("TeleportOptions")
+        opts.ServerInstanceId = target.id
+        TeleportService:TeleportAsync(CONFIG.PlaceId, { player }, opts)
     end)
+
+    if ok1 then
+        task.wait(1)
+        if teleportFailMsg then
+            return false, teleportFailMsg
+        end
+        return true
+    end
+
+    -- Cách 2: fallback hàm cũ
+    local ok2, err2 = pcall(function()
+        TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, target.id, player)
+    end)
+
+    if ok2 then
+        task.wait(1)
+        if teleportFailMsg then
+            return false, teleportFailMsg
+        end
+        return true
+    end
+
+    return false, tostring(err2)
 end
 
 -- ================== GUI ==================
-local player = Players.LocalPlayer
-local pg = player:WaitForChild("PlayerGui")
+local function getGuiParent()
+    local ok, hui = pcall(function()
+        if gethui then return gethui() end
+        return nil
+    end)
+    if ok and hui then return hui end
 
-local old = pg:FindFirstChild("HopMenuBloxFruit")
-if old then old:Destroy() end
+    local lp = Players.LocalPlayer
+    if lp then
+        local pg = lp:FindFirstChild("PlayerGui")
+        if pg then return pg end
+    end
 
-local gui = new("ScreenGui", {
+    if CoreGui then return CoreGui end
+    return nil
+end
+
+local parentGui = getGuiParent()
+if not parentGui then
+    return warn("[HopMenu] Không lấy được GUI parent")
+end
+
+-- Xoá menu cũ nếu chạy lại
+pcall(function()
+    local old = parentGui:FindFirstChild("HopMenuBloxFruit")
+    if old then old:Destroy() end
+end)
+
+local screen = new("ScreenGui", {
     Name = "HopMenuBloxFruit",
     ResetOnSpawn = false,
     IgnoreGuiInset = true,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     DisplayOrder = 999,
-}, pg)
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, parentGui)
 
-local cam = workspace.CurrentCamera
-local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
-
--- ---------- MAIN ----------
+-- ===== Khung chính =====
 local main = new("Frame", {
     Name = "Main",
-    Size = UDim2.fromOffset(252, 200),
-    Position = UDim2.fromOffset(
-        math.clamp(vp.X * 0.5 - 126, 10, math.max(10, vp.X - 262)),
-        math.clamp(vp.Y * 0.35 - 100, 10, math.max(10, vp.Y - 210))
-    ),
-    BackgroundColor3 = COLOR.Panel,
+    Size = UDim2.fromOffset(230, 210),
+    Position = UDim2.new(0, 40, 0, 120),
+    BackgroundColor3 = COLOR.Bg,
+    BackgroundTransparency = 0.05,
     BorderSizePixel = 0,
-    ClipsDescendants = true,
     Active = true,
-}, gui)
-corner(12, main)
-stroke(Color3.fromRGB(70, 70, 100), 1, 0.35, main)
+    ZIndex = 10,
+}, screen)
+corner(10, main)
+stroke(COLOR.Row, 1, main)
 
--- nền gradient mặc định
-local baseGradient = new("UIGradient", {
-    Color = ColorSequence.new(COLOR.Bg, COLOR.Panel),
-    Rotation = 90,
-}, main)
-
--- ảnh nền (nếu có)
+-- ===== Nền ảnh =====
 local bgAsset = resolveBg(CONFIG.BgImage)
 if bgAsset then
-    local bgImage = new("ImageLabel", {
-        Name = "BgImage",
-        Size = UDim2.new(1, 0, 1, 0),
+    local holder = new("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        ZIndex = 11,
+        ClipsDescendants = true,
+    }, main)
+    corner(10, holder)
+
+    new("ImageLabel", {
+        Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
         Image = bgAsset,
         ImageTransparency = CONFIG.BgTransparency,
         ScaleType = Enum.ScaleType.Crop,
-        ZIndex = 1,
-    }, main)
-    baseGradient.Enabled = false
+        ZIndex = 11,
+    }, holder)
+
+    new("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = CONFIG.BgDark,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, holder)
 end
 
--- lớp tối phủ lên ảnh
-local darkOverlay = new("Frame", {
-    Name = "DarkOverlay",
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundColor3 = Color3.fromRGB(10, 10, 16),
-    BackgroundTransparency = bgAsset and CONFIG.BgDark or 0.35,
-    BorderSizePixel = 0,
-    ZIndex = 2,
-}, main)
-
--- ---------- DÒNG 1: TITLE ----------
-local titleBar = new("Frame", {
+-- ===== Dòng 1: tiêu đề (kéo được) =====
+local titleBar = new("TextButton", {
     Name = "TitleBar",
-    Size = UDim2.new(1, 0, 0, 36),
-    BackgroundColor3 = Color3.fromRGB(14, 14, 20),
-    BackgroundTransparency = 0.15,
-    BorderSizePixel = 0,
-    ZIndex = 10,
-}, main)
-
-new("TextLabel", {
-    Size = UDim2.new(1, -44, 1, 0),
-    Position = UDim2.fromOffset(12, 0),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextColor3 = COLOR.Text,
-    Text = "Hop Server Ít Người",
-    ZIndex = 11,
-}, titleBar)
-
-local closeBtn = new("TextButton", {
-    Size = UDim2.fromOffset(28, 28),
-    Position = UDim2.new(1, -34, 0.5, -14),
-    BackgroundColor3 = Color3.fromRGB(70, 40, 46),
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = COLOR.Panel,
+    BackgroundTransparency = 0.35,
     BorderSizePixel = 0,
     AutoButtonColor = false,
+    Text = "  Hop Server Ít Người",
     Font = Enum.Font.GothamBold,
-    TextSize = 14,
-    TextColor3 = Color3.fromRGB(255, 150, 150),
-    Text = "×",
-    ZIndex = 12,
-}, titleBar)
-corner(6, closeBtn)
-closeBtn.MouseButton1Click:Connect(function()
-    gui:Destroy()
-end)
+    TextSize = 13,
+    TextColor3 = COLOR.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 20,
+}, main)
+corner(10, titleBar)
 
--- ---------- NÚT ----------
-local function makeButton(text, yOffset, withDot)
+-- che 2 góc dưới của title cho phẳng
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 10),
+    Position = UDim2.new(0, 0, 1, -10),
+    BackgroundColor3 = COLOR.Panel,
+    BackgroundTransparency = 0.35,
+    BorderSizePixel = 0,
+    ZIndex = 20,
+}, titleBar)
+
+-- nút thu nhỏ
+local minBtn = new("TextButton", {
+    Size = UDim2.fromOffset(24, 24),
+    Position = UDim2.new(1, -28, 0, 5),
+    BackgroundColor3 = COLOR.Row,
+    BackgroundTransparency = 0.2,
+    Text = "—",
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = COLOR.Text,
+    AutoButtonColor = false,
+    ZIndex = 21,
+}, titleBar)
+corner(6, minBtn)
+
+-- ===== Dòng 2: Auto =====
+local function makeButton(text, y)
     local btn = new("TextButton", {
-        Size = UDim2.new(1, -20, 0, 32),
-        Position = UDim2.fromOffset(10, yOffset),
+        Size = UDim2.new(1, -20, 0, 34),
+        Position = UDim2.fromOffset(10, y),
         BackgroundColor3 = COLOR.Row,
-        BackgroundTransparency = 0.05,
         BorderSizePixel = 0,
         AutoButtonColor = false,
+        Text = "  " .. text,
         Font = Enum.Font.GothamMedium,
         TextSize = 12,
-        TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = COLOR.Text,
-        Text = "   " .. text,
-        ZIndex = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 20,
     }, main)
     corner(8, btn)
-    stroke(Color3.fromRGB(62, 62, 88), 1, 0.55, btn)
-
-    local dot
-    if withDot then
-        dot = new("Frame", {
-            Size = UDim2.fromOffset(8, 8),
-            Position = UDim2.new(1, -22, 0.5, -4),
-            BackgroundColor3 = COLOR.Dim,
-            BorderSizePixel = 0,
-            ZIndex = 12,
-        }, btn)
-        new("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
-    end
 
     btn.MouseEnter:Connect(function()
-        TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = COLOR.Hover }):Play()
+        TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundColor3 = COLOR.Hover }):Play()
     end)
     btn.MouseLeave:Connect(function()
-        TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = COLOR.Row }):Play()
+        TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundColor3 = COLOR.Row }):Play()
     end)
 
-    return btn, dot
+    return btn
 end
 
-local autoBtn, autoDot = makeButton("Auto Hop Server Ít Người", 44, true)
-local listBtn          = makeButton("List Server Ít Người", 84, false)
-local discordBtn       = makeButton("Server Discord của tôi", 124, false)
+local autoBtn = makeButton("Auto Hop Server Ít Người", 42)
+local autoDot = new("Frame", {
+    Size = UDim2.fromOffset(8, 8),
+    Position = UDim2.new(1, -18, 0.5, -4),
+    BackgroundColor3 = COLOR.Dim,
+    BorderSizePixel = 0,
+    ZIndex = 21,
+}, autoBtn)
+corner(4, autoDot)
 
--- status
-local statusLabel = new("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 34),
-    Position = UDim2.fromOffset(10, 160),
+-- ===== Dòng 3: List =====
+local listBtn = makeButton("List Server Ít Người", 84)
+
+-- ===== Dòng 4: Discord =====
+local discordBtn = makeButton("Server Discord của tôi", 126)
+
+-- ===== Status =====
+local status = new("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 168),
     BackgroundTransparency = 1,
     Font = Enum.Font.Gotham,
-    TextSize = 11,
+    TextSize = 10.5,
     TextWrapped = true,
     TextXAlignment = Enum.TextXAlignment.Left,
-    TextYAlignment = Enum.TextYAlignment.Center,
+    TextYAlignment = Enum.TextYAlignment.Top,
     TextColor3 = COLOR.Dim,
-    Text = "",
-    ZIndex = 11,
+    Text = "Sẵn sàng. Bấm Auto để săn server trống.",
+    ZIndex = 20,
 }, main)
 
 local function setStatus(text, color)
-    statusLabel.Text = text
-    statusLabel.TextColor3 = color or COLOR.Dim
+    status.Text = text
+    status.TextColor3 = color or COLOR.Dim
 end
 
-setStatus("Sẵn sàng. Bấm Auto để săn server trống.")
+-- ================== PANEL LIST SERVER ==================
+local listPanel = new("Frame", {
+    Name = "ListPanel",
+    Size = UDim2.fromOffset(250, 300),
+    Position = UDim2.new(1, 10, 0, 0),
+    BackgroundColor3 = COLOR.Bg,
+    BackgroundTransparency = 0.05,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 25,
+}, main)
+corner(10, listPanel)
+stroke(COLOR.Row, 1, listPanel)
 
--- ---------- DRAG ----------
-local dragging, dragStart, startPos, dragInput = false, nil, nil, nil
+local listTitle = new("TextLabel", {
+    Size = UDim2.new(1, -60, 0, 32),
+    Position = UDim2.fromOffset(10, 4),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = COLOR.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Server ít người",
+    ZIndex = 21,
+}, listPanel)
+
+local refreshBtn = new("TextButton", {
+    Size = UDim2.fromOffset(46, 22),
+    Position = UDim2.new(1, -54, 0, 6),
+    BackgroundColor3 = COLOR.Row,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 10.5,
+    TextColor3 = COLOR.Accent,
+    Text = "Làm mới",
+    ZIndex = 21,
+}, listPanel)
+corner(6, refreshBtn)
+
+local closeBtn = new("TextButton", {
+    Size = UDim2.fromOffset(22, 22),
+    Position = UDim2.new(1, -78, 0, 6),
+    BackgroundColor3 = COLOR.Row,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = COLOR.Red,
+    Text = "×",
+    ZIndex = 21,
+}, listPanel)
+corner(6, closeBtn)
+
+local scroll = new("ScrollingFrame", {
+    Size = UDim2.new(1, -16, 1, -44),
+    Position = UDim2.fromOffset(8, 36),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = COLOR.Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    ZIndex = 21,
+}, listPanel)
+
+local layout = new("UIListLayout", {
+    Padding = UDim.new(0, 6),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, scroll)
+
+local function clearScroll()
+    for _, v in ipairs(scroll:GetChildren()) do
+        if v:IsA("GuiObject") and not v:IsA("UIListLayout") then
+            v:Destroy()
+        end
+    end
+end
+
+local function addRow(text, color, order, onClick)
+    local row = new("TextButton", {
+        Size = UDim2.new(1, -8, 0, 32),
+        BackgroundColor3 = COLOR.Row,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextColor3 = color or COLOR.Text,
+        Text = text,
+        LayoutOrder = order,
+        ZIndex = 22,
+    }, scroll)
+    corner(6, row)
+    if onClick then
+        row.MouseButton1Click:Connect(function() onClick(row) end)
+    end
+    return row
+end
+
+local function syncCanvas()
+    scroll.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 10)
+end
+layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(syncCanvas)
+
+local function buildList()
+    clearScroll()
+    addRow("  Đang tải danh sách server...", COLOR.Dim, 1)
+
+    task.spawn(function()
+        local servers, errMsg = getServers()
+        clearScroll()
+
+        if #servers == 0 then
+            addRow("  Không lấy được server", COLOR.Red, 1)
+            addRow("  " .. tostring(errMsg or "thử lại sau"), COLOR.Dim, 2)
+            syncCanvas()
+            return
+        end
+
+        table.sort(servers, function(a, b)
+            return (a.playing or 0) < (b.playing or 0)
+        end)
+
+        local count = 0
+        for _, s in ipairs(servers) do
+            if count >= CONFIG.MaxList then break end
+            count = count + 1
+
+            local p  = s.playing or 0
+            local mx = s.maxPlayers or "?"
+            local idStr = tostring(s.id or "")
+            local isHere = (s.id == game.JobId)
+
+            local label = string.format("  %d/%s  •  %s", p, tostring(mx), idStr:sub(1, 8))
+            if isHere then label = label .. "  (đang ở đây)" end
+
+            local color = COLOR.Text
+            if isHere then
+                color = COLOR.Yellow
+            elseif p <= 3 then
+                color = COLOR.Green
+            end
+
+            addRow(label, color, count, function(row)
+                if isHere then
+                    setStatus("Đang ở server này rồi", COLOR.Yellow)
+                    return
+                end
+                row.Text = "  Đang vào server..."
+                row.TextColor3 = COLOR.Accent
+                local ok, err = doHop(s)
+                if ok then
+                    setStatus("Đã gửi lệnh vào server ✔", COLOR.Green)
+                else
+                    row.TextColor3 = COLOR.Red
+                    row.Text = "  Lỗi: " .. tostring(err):sub(1, 40)
+                    setStatus("Không vào được: " .. tostring(err), COLOR.Red)
+                end
+            end)
+        end
+
+        syncCanvas()
+    end)
+end
+
+-- ================== KÉO THẢ ==================
+local dragging, dragStart, startPos = false, nil, nil
 
 titleBar.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
@@ -348,15 +621,9 @@ titleBar.InputBegan:Connect(function(input)
     end
 end)
 
-titleBar.InputChanged:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch then
-        dragInput = input
-    end
-end)
-
 UserInputService.InputChanged:Connect(function(input)
-    if dragging and input == dragInput and dragStart and startPos then
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
         local delta = input.Position - dragStart
         main.Position = UDim2.new(
             startPos.X.Scale, startPos.X.Offset + delta.X,
@@ -365,168 +632,43 @@ UserInputService.InputChanged:Connect(function(input)
     end
 end)
 
--- ================== LIST PANEL ==================
-local listW = math.clamp(vp.X - 40, 220, 280)
-local listH = math.clamp(vp.Y - 80, 200, 400)
+-- ================== THU NHỎ ==================
+local collapsed = false
+local bodyParts = { autoBtn, listBtn, discordBtn, status }
 
-local listPanel = new("Frame", {
-    Name = "ListPanel",
-    Size = UDim2.fromOffset(listW, listH),
-    Position = UDim2.fromOffset(
-        math.clamp(vp.X * 0.5 - listW * 0.5 + 140, 8, math.max(8, vp.X - listW - 8)),
-        math.clamp(vp.Y * 0.35 - listH * 0.5, 8, math.max(8, vp.Y - listH - 8))
-    ),
-    BackgroundColor3 = COLOR.Panel,
-    BorderSizePixel = 0,
-    Visible = false,
-    ClipsDescendants = true,
-    ZIndex = 10,
-}, gui)
-corner(12, listPanel)
-stroke(Color3.fromRGB(80, 80, 115), 1, 0.25, listPanel)
+local function setCollapsed(v)
+    collapsed = v
+    for _, obj in ipairs(bodyParts) do
+        obj.Visible = not v
+    end
+    if v then
+        listPanel.Visible = false
+        main.Size = UDim2.fromOffset(230, 34)
+        minBtn.Text = "+"
+    else
+        main.Size = UDim2.fromOffset(230, 210)
+        minBtn.Text = "—"
+    end
+end
 
-new("UIGradient", {
-    Color = ColorSequence.new(Color3.fromRGB(24, 24, 34), COLOR.Panel),
-    Rotation = 90,
-}, listPanel)
+minBtn.MouseButton1Click:Connect(function()
+    setCollapsed(not collapsed)
+end)
 
-new("TextLabel", {
-    Size = UDim2.new(1, -46, 0, 34),
-    Position = UDim2.fromOffset(12, 0),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextColor3 = COLOR.Text,
-    Text = "List Server Ít Người",
-    ZIndex = 21,
-}, listPanel)
+-- ================== SỰ KIỆN NÚT ==================
+listBtn.MouseButton1Click:Connect(function()
+    listPanel.Visible = not listPanel.Visible
+    if listPanel.Visible then buildList() end
+end)
 
-local listClose = new("TextButton", {
-    Size = UDim2.fromOffset(26, 26),
-    Position = UDim2.new(1, -32, 0, 4),
-    BackgroundColor3 = Color3.fromRGB(70, 40, 46),
-    BorderSizePixel = 0,
-    AutoButtonColor = false,
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = Color3.fromRGB(255, 150, 150),
-    Text = "×",
-    ZIndex = 22,
-}, listPanel)
-corner(6, listClose)
-listClose.MouseButton1Click:Connect(function()
+refreshBtn.MouseButton1Click:Connect(function()
+    buildList()
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
     listPanel.Visible = false
 end)
 
-local scroll = new("ScrollingFrame", {
-    Size = UDim2.new(1, -16, 1, -44),
-    Position = UDim2.fromOffset(8, 38),
-    BackgroundTransparency = 1,
-    BorderSizePixel = 0,
-    ScrollBarThickness = 4,
-    ScrollBarImageColor3 = COLOR.Accent,
-    CanvasSize = UDim2.new(0, 0, 0, 0),
-    ZIndex = 20,
-}, listPanel)
-
-local layout = new("UIListLayout", {
-    Padding = UDim.new(0, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-}, scroll)
-
-local function clearScroll()
-    for _, v in ipairs(scroll:GetChildren()) do
-        if v:IsA("GuiObject") then v:Destroy() end
-    end
-end
-
-local function buildList()
-    clearScroll()
-
-    new("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 60),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        TextSize = 12,
-        TextColor3 = COLOR.Dim,
-        Text = "Đang tải danh sách server...",
-        LayoutOrder = 1,
-        ZIndex = 22,
-    }, scroll)
-
-    task.spawn(function()
-        local servers = getServers()
-        clearScroll()
-
-        if #servers == 0 then
-            new("TextLabel", {
-                Size = UDim2.new(1, 0, 0, 70),
-                BackgroundTransparency = 1,
-                Font = Enum.Font.Gotham,
-                TextSize = 12,
-                TextWrapped = true,
-                TextColor3 = COLOR.Red,
-                Text = "Không lấy được danh sách server.\nThử lại sau vài giây.",
-                LayoutOrder = 1,
-                ZIndex = 22,
-            }, scroll)
-            return
-        end
-
-        table.sort(servers, function(a, b)
-            return (a.playing or 0) < (b.playing or 0)
-        end)
-
-        local count = 0
-        for _, s in ipairs(servers) do
-            if count >= CONFIG.MaxList then break end
-            count = count + 1
-
-            local p  = s.playing or 0
-            local mx = s.maxPlayers or "?"
-
-            local row = new("TextButton", {
-                Size = UDim2.new(1, -8, 0, 32),
-                BackgroundColor3 = COLOR.Row,
-                BorderSizePixel = 0,
-                AutoButtonColor = false,
-                Font = Enum.Font.GothamMedium,
-                TextSize = 11.5,
-                TextXAlignment = Enum.TextXAlignment.Left,
-                TextColor3 = (p <= 3) and COLOR.Green or COLOR.Text,
-                Text = string.format("  %d/%s người   •   %s", p, tostring(mx), tostring(s.id):sub(1, 10)),
-                LayoutOrder = count,
-                ZIndex = 22,
-            }, scroll)
-            corner(6, row)
-
-            row.MouseButton1Click:Connect(function()
-                row.Text = "  Đang vào server..."
-                local ok = doHop(s)
-                if not ok then
-                    setStatus("Vào server thất bại, thử lại.", COLOR.Red)
-                end
-            end)
-        end
-
-        local function syncCanvas()
-            scroll.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 10)
-        end
-        layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(syncCanvas)
-        syncCanvas()
-    end)
-end
-
--- ---------- DÒNG 3: LIST SERVER ----------
-listBtn.MouseButton1Click:Connect(function()
-    listPanel.Visible = not listPanel.Visible
-    if listPanel.Visible then
-        buildList()
-    end
-end)
-
--- ---------- DÒNG 4: DISCORD ----------
 discordBtn.MouseButton1Click:Connect(function()
     local fn = setclipboard or toclipboard or (syn and syn.setclipboard) or set_clipboard
     local ok = false
@@ -538,12 +680,13 @@ discordBtn.MouseButton1Click:Connect(function()
     end
 end)
 
--- ================== AUTO HOP LOGIC ==================
+-- ================== AUTO HOP ==================
 local autoRunning = false
 
 local function setAuto(on)
     autoRunning = on
     autoDot.BackgroundColor3 = on and COLOR.Green or COLOR.Dim
+    autoBtn.TextColor3 = on and COLOR.Green or COLOR.Text
 end
 
 autoBtn.MouseButton1Click:Connect(function()
@@ -557,26 +700,39 @@ autoBtn.MouseButton1Click:Connect(function()
     setStatus("Đang tìm server ít người...", COLOR.Accent)
 
     task.spawn(function()
+        local extra = 0          -- tự nới ngưỡng khi không tìm thấy
+        local maxExtra = 15
+
         while autoRunning do
-            local target = pickBest()
+            local limit = CONFIG.MaxPlayers + extra
+            local target = pickBest(limit)
 
             if not target then
-                setStatus("Không thấy server ≤ " .. CONFIG.MaxPlayers .. " người, thử lại...", COLOR.Red)
-                task.wait(CONFIG.Delay + 2)
+                if extra < maxExtra then
+                    extra = extra + 3
+                    setStatus(string.format("Không thấy ≤%d người → thử ≤%d...", limit, CONFIG.MaxPlayers + extra), COLOR.Accent)
+                    task.wait(1.5)
+                else
+                    setStatus("Không có server trống. Kiểm tra List Server.", COLOR.Red)
+                    extra = 0
+                    task.wait(CONFIG.Delay + 2)
+                end
             else
-                setStatus(string.format("→ %d/%s người, đang hop...",
+                extra = 0
+                setStatus(string.format("→ %d/%s người, đang vào...",
                     target.playing or 0, tostring(target.maxPlayers or "?")), COLOR.Accent)
 
-                local ok = doHop(target)
-                if not ok then
-                    setStatus("Hop lỗi, thử lại...", COLOR.Red)
+                local ok, err = doHop(target)
+                if ok then
+                    setStatus("Đã gửi lệnh vào server ✔", COLOR.Green)
+                    task.wait(CONFIG.Delay)
+                else
+                    setStatus("Hop lỗi: " .. tostring(err), COLOR.Red)
+                    task.wait(CONFIG.Delay + 1)
                 end
-                task.wait(CONFIG.Delay)
             end
         end
     end)
 end)
 
 setStatus("Sẵn sàng. Bấm Auto để săn server trống.")
-
-print("[Hop Menu] Loaded ✔  PlaceId =", CONFIG.PlaceId)
